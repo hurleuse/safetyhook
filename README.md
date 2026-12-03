@@ -37,6 +37,12 @@ FetchContent_MakeAvailable(safetyhook)
 
 If you want SafetyHook to fetch [Zydis](https://github.com/zyantific/zydis) you must enable the CMake option `-DSAFETYHOOK_FETCH_ZYDIS=ON`.
 
+### ntdll backend (Windows)
+
+By default SafetyHook manages memory through the kernel32 wrappers (`VirtualAlloc`, `VirtualProtect`, `VirtualQuery`, ...). Some protectors (VMProtect, for example) watch or reject those calls. Enable `-DSAFETYHOOK_USE_NT_API=ON` to have SafetyHook call ntdll's `NtAllocateVirtualMemory`, `NtFreeVirtualMemory`, `NtProtectVirtualMemory`, `NtQueryVirtualMemory`, `RtlPcToFileHeader` and `Rtl{Add,Remove}VectoredExceptionHandler` directly. The exports are resolved from the loaded ntdll on first use with `GetModuleHandleW`/`GetProcAddress`; `GetSystemInfo` is still used for page size and address limits. The public API is unchanged.
+
+With the amalgamated build, define `SAFETYHOOK_USE_NT_API=1` when compiling `safetyhook.cpp`.
+
 ## Usage
 
 ```C++

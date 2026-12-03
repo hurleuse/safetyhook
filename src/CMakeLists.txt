@@ -31,6 +31,10 @@ endif()
 
 if(WIN32)
     target_compile_definitions(safetyhook PRIVATE NOMINMAX=1)
+
+    if(SAFETYHOOK_USE_NT_API)
+        target_compile_definitions(safetyhook PRIVATE SAFETYHOOK_USE_NT_API=1)
+    endif()
 endif()
 
 safetyhook_enable_strict_warnings(safetyhook PRIVATE)
