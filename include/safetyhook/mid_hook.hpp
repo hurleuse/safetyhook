@@ -4,6 +4,7 @@
 #pragma once
 
 #ifndef SAFETYHOOK_USE_CXXMODULES
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -14,7 +15,6 @@ import std.compat;
 #include "safetyhook/allocator.hpp"
 #include "safetyhook/common.hpp"
 #include "safetyhook/context.hpp"
-#include "safetyhook/in_flight.hpp"
 #include "safetyhook/inline_hook.hpp"
 #include "safetyhook/utility.hpp"
 
@@ -36,8 +36,9 @@ using MidHookFn = void (*)(Context& ctx);
 
 /// @brief A mid function hook.
 /// @details See MidHookFn for what the destination may do. Lifetime: destroying or reset()ing the hook first restores
-/// the target bytes, then frees the stub. A thread already executing inside the stub or the callback at that moment is
-/// not waited for, so make sure no thread can be inside it before destroying the hook.
+/// the target bytes, then frees the stub and trampoline, unless the stub is running a call at that moment, in which
+/// case both are leaked instead. That check doesn't wait and can't see a thread that is just entering or leaving the
+/// stub; reset_after waits for running calls and covers those too.
 class SAFETYHOOK_API MidHook final {
 public:
     /// @brief Error type for MidHook.
@@ -165,7 +166,8 @@ public:
     MidHook(MidHook&& other) noexcept;
     MidHook& operator=(const MidHook&) = delete;
     MidHook& operator=(MidHook&& other) noexcept;
-    /// @brief Destroys the hook: restores the target first, then frees the stub (or leaks both if unhooking fails).
+    /// @brief Destroys the hook: restores the target first, then frees the stub (or leaks it and the trampoline if
+    /// unhooking fails or a call is running).
     ~MidHook();
 
     /// @brief Reset the hook.
@@ -173,11 +175,15 @@ public:
     /// @note This is called automatically in the destructor.
     void reset();
 
-    /// @brief Unhooks, waits for threads inside the hook to leave, then releases the stub and trampoline.
-    /// @details See InlineHook::reset_after. On timeout the stub and trampoline are leaked on purpose. A thread that
-    /// released its guard still runs the end of the stub and the relocated instructions afterwards; see InFlight.
+    /// @brief Unhooks, waits for every call that is still running to finish, then releases the stub and trampoline.
+    /// @details The stub counts the calls it is running, so the destination needs no cooperation. Once the counter is
+    /// zero, the other threads are also checked so that none is still executing the start or the end of the stub or
+    /// the relocated instructions (Windows only; on Linux threads can't be inspected and the counter alone decides).
+    /// On timeout, or if the target can't be restored, the stub and trampoline are leaked on purpose.
+    /// @param timeout How long to wait for running calls to finish.
     /// @return true if the stub and trampoline were freed, false if they were leaked.
-    bool reset_after(InFlight& in_flight, std::chrono::milliseconds timeout);
+    /// @note Never call this from the destination: it would wait for its own call and then leak.
+    bool reset_after(std::chrono::milliseconds timeout);
 
     /// @brief Get a pointer to the target.
     /// @return A pointer to the target.
@@ -211,8 +217,22 @@ public:
 private:
     // Member order matters: members are destroyed in reverse order, so m_hook (which restores the target bytes) must be
     // declared AFTER m_stub (which frees the stub the patched target jumps to).
+    /// Number of threads between the stub's `lock inc` and `lock dec`. It lives on the heap, away from the stub's code
+    /// pages (writing next to code that is being executed is slow on x86), on a cache line of its own.
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure was padded due to alignment specifier: that's the point
+#endif
+    struct alignas(64) CallCount {
+        std::atomic<size_t> value{};
+    };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
     uint8_t* m_target{};
     MidHookFn m_destination{};
+    std::unique_ptr<CallCount> m_calls{};
     Allocation m_stub{};
     InlineHook m_hook{};
 
@@ -220,5 +240,7 @@ private:
         const std::shared_ptr<Allocator>& allocator, uint8_t* target, MidHookFn destination);
     void destroy();
     void leak();
+    [[nodiscard]] bool busy() const;
+    [[nodiscard]] bool wait_until_unused(std::chrono::milliseconds timeout) const;
 };
 } // namespace safetyhook

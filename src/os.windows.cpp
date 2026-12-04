@@ -24,6 +24,8 @@
 #error "Windows.h not found"
 #endif
 
+#include <tlhelp32.h>
+
 #include "safetyhook/os.hpp"
 
 // When enabled, memory management and the trap exception handler go straight to ntdll's Nt*/Rtl* exports
@@ -154,6 +156,91 @@ void remove_exception_handler(void* handle) {
     }
 }
 
+constexpr NtStatus STATUS_NO_MORE_ENTRIES_ = static_cast<NtStatus>(0x8000001A);
+constexpr ULONG THREAD_BASIC_INFORMATION_CLASS = 0; // THREADINFOCLASS::ThreadBasicInformation
+
+struct ThreadBasicInformation {
+    NtStatus exit_status;
+    PVOID teb_base_address;
+    HANDLE unique_process;
+    HANDLE unique_thread;
+    ULONG_PTR affinity_mask;
+    LONG priority;
+    LONG base_priority;
+};
+
+constinit NtdllExport<NtStatus(NTAPI*)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE)> nt_get_next_thread{
+    "NtGetNextThread"};
+constinit NtdllExport<NtStatus(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG)> nt_query_information_thread{
+    "NtQueryInformationThread"};
+constinit NtdllExport<NtStatus(NTAPI*)(HANDLE, PULONG)> nt_suspend_thread{"NtSuspendThread"};
+constinit NtdllExport<NtStatus(NTAPI*)(HANDLE, PULONG)> nt_resume_thread{"NtResumeThread"};
+constinit NtdllExport<NtStatus(NTAPI*)(HANDLE, PCONTEXT)> nt_get_context_thread{"NtGetContextThread"};
+constinit NtdllExport<NtStatus(NTAPI*)(HANDLE)> nt_close{"NtClose"};
+
+/// Calls visit(thread) for every thread of this process except the calling one, until visit returns false. The
+/// handle allows suspending, resuming and reading the context. Returns false if the threads couldn't be enumerated.
+template <typename Visit> bool for_each_other_thread(Visit&& visit) {
+    auto* next_thread = nt_get_next_thread.get();
+    auto* query = nt_query_information_thread.get();
+    auto* close = nt_close.get();
+
+    if (next_thread == nullptr || query == nullptr || close == nullptr) {
+        return false;
+    }
+
+    HANDLE thread = nullptr;
+
+    for (;;) {
+        HANDLE next = nullptr;
+        const auto status = next_thread(current_process(), thread,
+            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, 0, &next);
+
+        if (thread != nullptr) {
+            close(thread);
+        }
+
+        if (!nt_success(status)) {
+            return status == STATUS_NO_MORE_ENTRIES_;
+        }
+
+        thread = next;
+
+        // A thread that can't be identified might be this one, and suspending it would never return.
+        ThreadBasicInformation info{};
+
+        if (!nt_success(query(thread, THREAD_BASIC_INFORMATION_CLASS, &info, sizeof(info), nullptr))) {
+            close(thread);
+            return false;
+        }
+
+        if (info.teb_base_address == NtCurrentTeb()) {
+            continue;
+        }
+
+        if (!visit(thread)) {
+            close(thread);
+            return true;
+        }
+    }
+}
+
+bool suspend_thread(HANDLE thread) {
+    auto* fn = nt_suspend_thread.get();
+    return fn != nullptr && nt_success(fn(thread, nullptr));
+}
+
+void resume_thread(HANDLE thread) {
+    if (auto* fn = nt_resume_thread.get()) {
+        fn(thread, nullptr);
+    }
+}
+
+bool get_thread_context(HANDLE thread, CONTEXT* ctx) {
+    auto* fn = nt_get_context_thread.get();
+    return fn != nullptr && nt_success(fn(thread, ctx));
+}
+
 /// Code outside ntdll that protect() runs through. Everything this backend calls lives in ntdll, which
 /// trap_threads already keeps executable as a whole.
 std::array<const uint8_t*, 0> protect_call_path() {
@@ -195,6 +282,56 @@ void* add_exception_handler(PVECTORED_EXCEPTION_HANDLER handler) {
 
 void remove_exception_handler(void* handle) {
     RemoveVectoredExceptionHandler(handle);
+}
+
+/// Calls visit(thread) for every thread of this process except the calling one, until visit returns false. The
+/// handle allows suspending, resuming and reading the context. Returns false if the threads couldn't be enumerated.
+template <typename Visit> bool for_each_other_thread(Visit&& visit) {
+    const auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    const auto process_id = GetCurrentProcessId();
+    const auto current_thread_id = GetCurrentThreadId();
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+
+    for (auto found = Thread32First(snapshot, &entry); found != FALSE; found = Thread32Next(snapshot, &entry)) {
+        if (entry.th32OwnerProcessID != process_id || entry.th32ThreadID == current_thread_id) {
+            continue;
+        }
+
+        // A thread that exited since the snapshot can't be opened, and can't be running anything either.
+        const auto thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, entry.th32ThreadID);
+
+        if (thread == nullptr) {
+            continue;
+        }
+
+        const auto keep_going = visit(thread);
+        CloseHandle(thread);
+
+        if (!keep_going) {
+            break;
+        }
+    }
+
+    CloseHandle(snapshot);
+    return true;
+}
+
+bool suspend_thread(HANDLE thread) {
+    return SuspendThread(thread) != static_cast<DWORD>(-1);
+}
+
+void resume_thread(HANDLE thread) {
+    ResumeThread(thread);
+}
+
+bool get_thread_context(HANDLE thread, CONTEXT* ctx) {
+    return GetThreadContext(thread, ctx) != FALSE;
 }
 
 /// Code outside ntdll that protect() runs through: the kernel32 stub and the kernelbase implementation.
@@ -685,6 +822,40 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_len, uint8_
     }
 
     return {};
+}
+
+bool any_thread_executing_in(std::span<const std::span<const uint8_t>> ranges) {
+    bool inside = false;
+
+    const auto enumerated = backend::for_each_other_thread([&](HANDLE thread) {
+        // Suspended only while its context is read, and nothing here allocates, so a thread that holds the heap lock
+        // (or any other) can't make this wait on it.
+        if (!backend::suspend_thread(thread)) {
+            return true; // Exiting.
+        }
+
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_CONTROL;
+        const auto read = backend::get_thread_context(thread, &ctx);
+        backend::resume_thread(thread);
+
+        if (!read) {
+            inside = true;
+            return false;
+        }
+
+#if SAFETYHOOK_ARCH_X86_64
+        const auto* ip = reinterpret_cast<const uint8_t*>(ctx.Rip);
+#elif SAFETYHOOK_ARCH_X86_32
+        const auto* ip = reinterpret_cast<const uint8_t*>(ctx.Eip);
+#endif
+
+        inside = std::ranges::any_of(ranges,
+            [ip](std::span<const uint8_t> range) { return ip >= range.data() && ip < range.data() + range.size(); });
+        return !inside;
+    });
+
+    return !enumerated || inside;
 }
 
 void fix_ip(ThreadContext thread_ctx, uint8_t* old_ip, uint8_t* new_ip) {

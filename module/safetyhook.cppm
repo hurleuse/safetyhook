@@ -34,6 +34,7 @@ export {
     using safetyhook::MidHookFn;
 
     // os.hpp
+    using safetyhook::any_thread_executing_in;
     using safetyhook::fix_ip;
     using safetyhook::IpMapping;
     using safetyhook::OsError;

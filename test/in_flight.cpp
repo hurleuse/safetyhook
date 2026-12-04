@@ -109,14 +109,6 @@ bool is_committed(const void* address) {
     return VirtualQuery(address, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT;
 }
 
-// A private allocator is released once nothing references it, so a freed trampoline or stub becomes uncommitted.
-uint8_t* first_block_of(const std::shared_ptr<safetyhook::Allocator>& allocator) {
-    auto probe = allocator->allocate(16);
-    EXPECT_TRUE(probe.has_value());
-    auto* block = probe->data();
-    probe->free();
-    return block;
-}
 } // namespace
 
 TEST(HookInFlight, InlineResetAfterFreesTrampolineWhenNobodyIsInside) {
@@ -163,67 +155,6 @@ TEST(HookInFlight, InlineResetAfterKeepsTrampolineWhenDisableFails) {
     safetyhook::InFlight in_flight;
     EXPECT_FALSE(hook->reset_after(in_flight, 20ms));
     EXPECT_TRUE(is_committed(trampoline));
-}
-
-TEST(HookInFlight, MidResetAfterReportsTimeoutAndRestoresTarget) {
-    CodePage page;
-    auto hook = safetyhook::MidHook::create(page.code, +[](safetyhook::Context&) {});
-    ASSERT_TRUE(hook.has_value());
-    ASSERT_NE(page.code[0], 0xB8);
-
-    safetyhook::InFlight in_flight;
-    auto guard = in_flight.enter();
-
-    EXPECT_FALSE(hook->reset_after(in_flight, 20ms));
-    EXPECT_EQ(page.code[0], 0xB8);
-
-    guard = {};
-    EXPECT_TRUE(hook->reset_after(in_flight, 20ms));
-}
-
-TEST(HookInFlight, MidResetAfterKeepsMemoryWhenTimedOut) {
-    CodePage page;
-    auto allocator = safetyhook::Allocator::create();
-    auto* block = first_block_of(allocator);
-    auto hook = safetyhook::MidHook::create(allocator, page.code, +[](safetyhook::Context&) {});
-    allocator.reset();
-    ASSERT_TRUE(hook.has_value());
-
-    safetyhook::InFlight in_flight;
-    auto guard = in_flight.enter();
-
-    EXPECT_FALSE(hook->reset_after(in_flight, 20ms));
-    EXPECT_EQ(page.code[0], 0xB8);
-    EXPECT_TRUE(is_committed(block));
-}
-
-TEST(HookInFlight, MidResetAfterKeepsMemoryWhenDisableFails) {
-    CodePage page;
-    auto allocator = safetyhook::Allocator::create();
-    auto* block = first_block_of(allocator);
-    auto hook = safetyhook::MidHook::create(allocator, page.code, +[](safetyhook::Context&) {});
-    allocator.reset();
-    ASSERT_TRUE(hook.has_value());
-
-    page.decommit();
-
-    safetyhook::InFlight in_flight;
-    EXPECT_FALSE(hook->reset_after(in_flight, 20ms));
-    EXPECT_TRUE(is_committed(block));
-}
-
-TEST(HookInFlight, MidResetAfterFreesMemoryWhenNobodyIsInside) {
-    CodePage page;
-    auto allocator = safetyhook::Allocator::create();
-    auto* block = first_block_of(allocator);
-    auto hook = safetyhook::MidHook::create(allocator, page.code, +[](safetyhook::Context&) {});
-    allocator.reset();
-    ASSERT_TRUE(hook.has_value());
-
-    safetyhook::InFlight in_flight;
-    EXPECT_TRUE(hook->reset_after(in_flight, 100ms));
-    EXPECT_EQ(page.code[0], 0xB8);
-    EXPECT_FALSE(is_committed(block));
 }
 
 namespace {

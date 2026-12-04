@@ -90,6 +90,14 @@ struct IpMapping {
 [[nodiscard]] std::expected<void, OsError> SAFETYHOOK_API trap_threads(
     uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn);
 
+/// @brief Reports whether another thread of the process is executing inside one of `ranges`.
+/// @details Threads are suspended one at a time, only for as long as it takes to read their instruction pointer, so
+/// this never suspends two threads at once and can't deadlock on a lock held by a suspended thread. A thread that
+/// can't be suspended is exiting and is skipped; a thread whose context can't be read counts as inside.
+/// @return true if a thread is (or may be) inside, false if none is. Also true if threads can't be enumerated.
+/// @note Linux can't inspect other threads; there it always returns false.
+[[nodiscard]] bool SAFETYHOOK_API any_thread_executing_in(std::span<const std::span<const uint8_t>> ranges);
+
 /// @brief Will modify the context of a thread's IP to point to a new address if its IP is at the old address.
 /// @param ctx The thread context to modify.
 /// @param old_ip The old IP address.

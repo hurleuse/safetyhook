@@ -12,6 +12,8 @@ push edx
 push esi
 push edi
 pushfd
+; count the call (MidHook::m_calls); setup writes the counter's address over the 0
+lock inc dword [0]
 sub esp, 128
 movdqu [esp+112], xmm7
 movdqu [esp+96], xmm6
@@ -42,6 +44,8 @@ movdqu xmm5, [esp+80]
 movdqu xmm6, [esp+96]
 movdqu xmm7, [esp+112]
 add esp, 128
+; the call is over; rflags are restored right after
+lock dec dword [0]
 popfd
 pop edi
 pop esi
@@ -54,6 +58,7 @@ lea esp, [esp+4] ; skip original esp
 pop esp
 ret
 
+align 4, db 0xCC
 destination:
 dd 0
 trampoline:

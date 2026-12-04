@@ -11,19 +11,17 @@ import std.compat;
 #endif
 
 namespace safetyhook {
-/// @brief Counts threads that are currently running inside a hook's destination.
-/// @details A hook can only restore the target bytes; it cannot know that another thread is still executing the
-/// trampoline or the destination. Put `auto guard = in_flight.enter();` first in the destination, then unhook with
-/// `InlineHook::reset_after` / `MidHook::reset_after`, which wait for the counter to reach zero before the hook
-/// memory is released. If the wait times out the memory is leaked on purpose: a leak is better than a crash in a thread
-/// that returns into freed code.
+/// @brief Counts threads that are currently running inside an InlineHook's destination.
+/// @details An InlineHook's destination is your code, and it calls the original through the trampoline whenever it
+/// likes, so the hook can't tell on its own whether a thread will still need the trampoline. Put
+/// `auto guard = in_flight.enter();` first in the destination, then unhook with `InlineHook::reset_after`, which waits
+/// for the counter to reach zero before freeing the trampoline. If the wait times out the trampoline is leaked on
+/// purpose: a leak is better than a crash in a thread that returns into freed code.
+/// (MidHook doesn't need this: its stub counts its own calls; see MidHook::reset_after.)
 /// @note Header-only, lock-free, no thread-local storage, no allocation.
-/// @note Limits:
-/// - Entry gap: a thread that already jumped through the (now restored) patch but has not reached `enter()` yet is not
-///   counted. Keep the code before `enter()` as short as possible (ideally nothing).
-/// - Exit gap: after `Guard` is destroyed on return from the destination, the thread still runs the destination
-///   epilogue (and for `MidHook`, the stub context-restore epilogue and relocated trampoline instructions). `InFlight`
-///   closes the window spent inside the callback, not those final instructions.
+/// @note The one gap: a thread that already jumped through the (now restored) patch but has not reached `enter()` yet
+/// is not counted, and will call the trampoline later. Keep `enter()` the first statement of the destination. Once
+/// the guard is released the thread only runs the rest of your function, which isn't freed, so there is no gap there.
 class InFlight {
 public:
     /// @brief RAII token: the thread counts as inside the hook while the guard is alive.

@@ -6,6 +6,7 @@ set(SAFETYHOOK_TEST_SOURCES
     inline_hook.x86_64.cpp
     main.cpp
     mid_hook.cpp
+    mid_hook_lifetime.cpp
     os.windows.cpp
     vmt_hook.cpp
     vmt_targets.cpp

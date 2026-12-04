@@ -21,6 +21,9 @@ push r14
 push r15
 pushfq
 cld ; the ABI requires DF=0 when calling the destination; the caller's DF is restored by popfq
+; count the call (MidHook::m_calls); rflags and rax are already saved
+mov rax, [rel calls]
+lock inc qword [rax]
 sub rsp, 256
 movdqu [rsp+240], xmm15
 movdqu [rsp+224], xmm14
@@ -76,6 +79,9 @@ movdqu xmm13, [rsp+208]
 movdqu xmm14, [rsp+224]
 movdqu xmm15, [rsp+240]
 add rsp, 256
+; the call is over; rax and rflags are restored right after
+mov rax, [rel calls]
+lock dec qword [rax]
 popfq
 pop r15
 pop r14
@@ -96,6 +102,9 @@ lea rsp, [rsp+8] ; skip original rsp
 pop rsp
 ret
 
+align 8, db 0xCC
+calls:
+dq 0
 destination:
 dq 0
 trampoline:

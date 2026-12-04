@@ -39,14 +39,27 @@ If you want SafetyHook to fetch [Zydis](https://github.com/zyantific/zydis) you 
 
 ### Unhooking while threads are inside a hook
 
-Destroying a hook restores the target, but a thread that is already running the destination may still return into the trampoline (or, for a `MidHook`, the stub). To unhook safely while the target is still being called, count those threads with a `safetyhook::InFlight` and unhook with `reset_after`:
+Destroying a hook restores the target and frees the hook's memory, but a thread that is in the middle of a hooked call may still need that memory. `reset_after` restores the target, waits for those calls to finish and only then frees the memory. If they don't finish in time (or the target can't be restored), it leaks the memory on purpose and returns `false`.
+
+A `MidHook` needs no cooperation: its stub counts the calls it is running.
+
+```C++
+// Waits up to a second for running calls of the callback to return.
+if (!g_mid_hook.reset_after(std::chrono::seconds{1})) {
+    // Still busy after a second: the stub and trampoline were leaked instead of freed.
+}
+```
+
+Once the count drops to zero, `reset_after` also checks every other thread, one at a time, to make sure none is still executing the first or last few instructions of the stub or the relocated instructions. That check is Windows-only; on Linux the counter alone decides. Even a plain `reset()` or destructor won't free the stub while a call is counted, and leaks it instead; it just doesn't wait.
+
+An `InlineHook`'s destination is your own function, which calls the original through the trampoline whenever it likes, so it has to say when it is busy. Count it with a `safetyhook::InFlight`:
 
 ```C++
 safetyhook::InFlight g_in_flight{};
 SafetyHookInline g_hook{};
 
 int hook_fn(int x) {
-    auto guard = g_in_flight.enter();
+    auto guard = g_in_flight.enter(); // first statement
     return g_hook.call<int>(x);
 }
 
@@ -56,7 +69,9 @@ if (!g_hook.reset_after(g_in_flight, std::chrono::seconds{1})) {
 }
 ```
 
-`reset_after` restores the target, waits for the counter to reach zero and only then frees the hook's memory; on timeout it leaks it on purpose. It cannot see a thread that entered the hook but has not reached `enter()` yet, or (for a `MidHook`) one that left the callback but is still running the stub's epilogue, so keep `enter()` first in the destination.
+The one thing `InFlight` can't see is a thread that has entered `hook_fn` but hasn't reached `enter()` yet, so keep `enter()` first.
+
+Never call `reset_after` from inside the hook it removes: it would wait for its own call and time out.
 
 ### ntdll backend (Windows)
 

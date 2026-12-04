@@ -220,6 +220,10 @@ std::expected<void, OsError> trap_threads(uint8_t* from, uint8_t* to, size_t len
     return trap_threads(from, len, to, len, {}, run_fn);
 }
 
+bool any_thread_executing_in([[maybe_unused]] std::span<const std::span<const uint8_t>> ranges) {
+    return false;
+}
+
 void fix_ip([[maybe_unused]] ThreadContext ctx, [[maybe_unused]] uint8_t* old_ip, [[maybe_unused]] uint8_t* new_ip) {
 }
 
