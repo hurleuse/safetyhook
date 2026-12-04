@@ -4,6 +4,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <span>
+#include <vector>
 
 #include "safetyhook/common.hpp"
 #include "safetyhook/utility.hpp"
@@ -378,13 +380,19 @@ SystemInfo system_info() {
 }
 
 struct TrapInfo {
+    uint8_t* from;
+    size_t from_len;
     uint8_t* from_page_start;
     uint8_t* from_page_end;
-    uint8_t* from;
+    uint8_t* to;
+    size_t to_len;
     uint8_t* to_page_start;
     uint8_t* to_page_end;
-    uint8_t* to;
-    size_t len;
+    std::vector<IpMapping> mappings;
+    // Set once trap_threads has restored the protection. A thread can still be handed an execute fault that it raised
+    // while the pages were non-executable, so a closed trap keeps redirecting late execute faults, but nothing else:
+    // a genuine fault on the page has to reach the thread's own handlers.
+    bool closed;
 };
 
 class TrapManager final {
@@ -401,81 +409,141 @@ public:
         is_destructed = true;
     }
 
-    TrapInfo* find_trap(uint8_t* address) {
-        auto search = std::find_if(m_traps.begin(), m_traps.end(), [address](auto& trap) {
-            return address >= trap.second.from && address < trap.second.from + trap.second.len;
-        });
+    TrapManager(const TrapManager&) = delete;
+    TrapManager& operator=(const TrapManager&) = delete;
 
-        if (search == m_traps.end()) {
-            return nullptr;
-        }
-
-        return &search->second;
-    }
-
-    TrapInfo* find_trap_page(uint8_t* address) {
-        auto search = std::find_if(m_traps.begin(), m_traps.end(), [address](auto& trap) {
-            return address >= trap.second.from_page_start && address < trap.second.from_page_end;
-        });
-
-        if (search != m_traps.end()) {
-            return &search->second;
-        }
-
-        search = std::find_if(m_traps.begin(), m_traps.end(), [address](auto& trap) {
-            return address >= trap.second.to_page_start && address < trap.second.to_page_end;
-        });
-
-        if (search != m_traps.end()) {
-            return &search->second;
-        }
-
-        return nullptr;
-    }
-
-    void add_trap(uint8_t* from, uint8_t* to, size_t len) {
+    void add_trap(uint8_t* from, size_t from_len, uint8_t* to, size_t to_len, size_t page_size,
+        std::span<const IpMapping> mappings) {
         TrapInfo info{};
-        info.from_page_start = align_down(from, 0x1000);
-        info.from_page_end = align_up(from + len, 0x1000);
         info.from = from;
-        info.to_page_start = align_down(to, 0x1000);
-        info.to_page_end = align_up(to + len, 0x1000);
+        info.from_len = from_len;
+        info.from_page_start = align_down(from, page_size);
+        info.from_page_end = align_up(from + from_len, page_size);
         info.to = to;
-        info.len = len;
+        info.to_len = to_len;
+        info.to_page_start = align_down(to, page_size);
+        info.to_page_end = align_up(to + to_len, page_size);
+        info.mappings.assign(mappings.begin(), mappings.end());
+
+        // trap_threads calls are serialized, so every other trap is closed. Drop the closed ones whose bytes overlap
+        // the new trap (disable undoing enable, a reused allocator slot); unrelated hooks on the same page stay.
+        const auto overlaps = [](const uint8_t* a, size_t a_len, const uint8_t* b, size_t b_len) {
+            return a < b + b_len && b < a + a_len;
+        };
+
+        std::erase_if(m_traps, [&](const auto& entry) {
+            const auto& other = entry.second;
+            return overlaps(info.from, info.from_len, other.from, other.from_len) ||
+                   overlaps(info.from, info.from_len, other.to, other.to_len) ||
+                   overlaps(info.to, info.to_len, other.from, other.from_len) ||
+                   overlaps(info.to, info.to_len, other.to, other.to_len);
+        });
 
         m_traps.insert_or_assign(from, std::move(info));
     }
+
+    void close_trap(uint8_t* from, bool keep_mappings) {
+        if (auto it = m_traps.find(from); it != m_traps.end()) {
+            it->second.closed = true;
+
+            if (!keep_mappings) {
+                it->second.mappings.clear();
+                it->second.to_page_start = nullptr;
+                it->second.to_page_end = nullptr;
+            }
+        }
+    }
+
+    void remove_trap(uint8_t* from) { m_traps.erase(from); }
 
 private:
     std::map<uint8_t*, TrapInfo> m_traps;
     PVOID m_trap_veh{};
 
-    static LONG CALLBACK trap_handler(PEXCEPTION_POINTERS exp) {
-        auto exception_code = exp->ExceptionRecord->ExceptionCode;
+    TrapInfo* find_trap(uint8_t* address, bool closed) {
+        for (auto& [from, trap] : m_traps) {
+            if (trap.closed == closed && address >= trap.from && address < trap.from + trap.from_len) {
+                return &trap;
+            }
+        }
 
-        if (exception_code != EXCEPTION_ACCESS_VIOLATION) {
+        return nullptr;
+    }
+
+    bool on_trap_page(uint8_t* address, bool closed) const {
+        return std::ranges::any_of(m_traps, [address, closed](const auto& entry) {
+            const auto& trap = entry.second;
+            return trap.closed == closed && ((address >= trap.from_page_start && address < trap.from_page_end) ||
+                                                (address >= trap.to_page_start && address < trap.to_page_end));
+        });
+    }
+
+    static bool is_executable_now(const uint8_t* address) {
+        MEMORY_BASIC_INFORMATION mbi{};
+
+        return backend::query(address, &mbi) && mbi.State == MEM_COMMIT && (mbi.Protect & EXECUTABLE_PROTECTION) != 0 &&
+               (mbi.Protect & PAGE_GUARD) == 0;
+    }
+
+    static void apply_mappings(PCONTEXT ctx, const TrapInfo& trap) {
+#if SAFETYHOOK_ARCH_X86_64
+        const auto ip = ctx->Rip;
+#elif SAFETYHOOK_ARCH_X86_32
+        const auto ip = ctx->Eip;
+#endif
+
+        for (const auto& mapping : trap.mappings) {
+            if (ip == reinterpret_cast<uintptr_t>(trap.from + mapping.from_offset)) {
+                fix_ip(ctx, trap.from + mapping.from_offset, trap.to + mapping.to_offset);
+                return;
+            }
+        }
+    }
+
+    static LONG CALLBACK trap_handler(PEXCEPTION_POINTERS exp) {
+        const auto* record = exp->ExceptionRecord;
+
+        if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
 
         std::scoped_lock lock{mutex};
-        auto* faulting_address = reinterpret_cast<uint8_t*>(exp->ExceptionRecord->ExceptionInformation[1]);
-        auto* trap = instance->find_trap(faulting_address);
 
-        if (trap == nullptr) {
-            if (instance->find_trap_page(faulting_address) != nullptr) {
-                return EXCEPTION_CONTINUE_EXECUTION;
-            } else {
-                return EXCEPTION_CONTINUE_SEARCH;
+        if (instance == nullptr) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+
+        constexpr ULONG_PTR EXECUTE_FAULT = 8;
+        const auto is_execute_fault = record->ExceptionInformation[0] == EXECUTE_FAULT;
+        auto* faulting_address = reinterpret_cast<uint8_t*>(record->ExceptionInformation[1]);
+
+        // While the pages are unprotected every thread touching them waits; one stopped on a stolen instruction is
+        // moved to its copy.
+        if (auto* trap = instance->find_trap(faulting_address, false)) {
+            apply_mappings(exp->ContextRecord, *trap);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+
+        if (instance->on_trap_page(faulting_address, false)) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+
+        // After the window, only an execute fault on a page that is executable again can be a late one. Anything else
+        // (a write to the code page, the page freed and reused as data) is genuine.
+        if (!is_execute_fault || !is_executable_now(faulting_address)) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+
+        if (auto* trap = instance->find_trap(faulting_address, true)) {
+            if (!trap->mappings.empty() && is_executable_now(trap->to)) {
+                apply_mappings(exp->ContextRecord, *trap);
             }
+
+            return EXCEPTION_CONTINUE_EXECUTION;
         }
 
-        auto* ctx = exp->ContextRecord;
-
-        for (size_t i = 0; i < trap->len; i++) {
-            fix_ip(ctx, trap->from + i, trap->to + i);
-        }
-
-        return EXCEPTION_CONTINUE_EXECUTION;
+        return instance->on_trap_page(faulting_address, true) ? EXCEPTION_CONTINUE_EXECUTION
+                                                              : EXCEPTION_CONTINUE_SEARCH;
     }
 };
 
@@ -511,55 +579,112 @@ static bool must_stay_executable(
         [&](const uint8_t* entry) { return entry != nullptr && entry < page_end && entry + 0x20 > page_start; });
 }
 
-void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn) {
+std::expected<void, OsError> trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn) {
+    std::vector<IpMapping> identity(len);
+
+    for (size_t i = 0; i < len; ++i) {
+        identity[i] = {i, i};
+    }
+
+    return trap_threads(from, len, to, len, identity, run_fn);
+}
+
+std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_len, uint8_t* to, size_t to_len,
+    std::span<const IpMapping> mappings, const std::function<void()>& run_fn) {
     MEMORY_BASIC_INFORMATION self_mbi{};
     MEMORY_BASIC_INFORMATION from_mbi{};
     MEMORY_BASIC_INFORMATION to_mbi{};
 
-    backend::query(reinterpret_cast<void*>(find_me), &self_mbi);
-    backend::query(from, &from_mbi);
-    backend::query(to, &to_mbi);
-
-    if (to_mbi.State != MEM_COMMIT) {
-        return;
+    if (!backend::query(reinterpret_cast<void*>(find_me), &self_mbi) || !backend::query(from, &from_mbi) ||
+        !backend::query(to, &to_mbi) || from_mbi.State != MEM_COMMIT || to_mbi.State != MEM_COMMIT) {
+        return std::unexpected{OsError::FAILED_TO_QUERY};
     }
 
     DWORD new_protect = PAGE_READWRITE;
 
-    if (must_stay_executable(from, len, from_mbi, self_mbi) || must_stay_executable(to, len, to_mbi, self_mbi)) {
+    if (must_stay_executable(from, from_len, from_mbi, self_mbi) ||
+        must_stay_executable(to, to_len, to_mbi, self_mbi)) {
         new_protect = PAGE_EXECUTE_READWRITE;
-    }
-
-    if (!TrapManager::is_destructed) {
-        std::scoped_lock lock{TrapManager::mutex};
-
-        if (TrapManager::instance == nullptr) {
-            TrapManager::instance = std::make_unique<TrapManager>();
-        }
-
-        TrapManager::instance->add_trap(from, to, len);
     }
 
     // Make sure we aren't working on a different address in the same memory page on a different thread.
     std::scoped_lock vp_lock{virtual_protect_mutex};
 
-    // Only restore what was actually changed; a failed call leaves the old protection unset.
+    // The trap lives only while the pages are unprotected; a stale one would make the handler swallow genuine access
+    // violations on those pages forever.
+    enum class Disposition { REMOVE, CLOSE_WITHOUT_MAPPINGS, CLOSE };
+
+    struct TrapGuard {
+        uint8_t* from{};
+        bool active{};
+        Disposition disposition{Disposition::REMOVE};
+
+        ~TrapGuard() {
+            if (!active) {
+                return;
+            }
+
+            std::scoped_lock lock{TrapManager::mutex};
+
+            if (TrapManager::instance == nullptr) {
+                return;
+            }
+
+            if (disposition == Disposition::REMOVE) {
+                TrapManager::instance->remove_trap(from);
+            } else {
+                TrapManager::instance->close_trap(from, disposition == Disposition::CLOSE);
+            }
+        }
+    } trap_guard{from};
+
+    {
+        std::scoped_lock lock{TrapManager::mutex};
+
+        if (!TrapManager::is_destructed) {
+            if (TrapManager::instance == nullptr) {
+                TrapManager::instance = std::make_unique<TrapManager>();
+            }
+
+            TrapManager::instance->add_trap(from, from_len, to, to_len, system_info().page_size, mappings);
+            trap_guard.active = true;
+        }
+    }
+
     DWORD from_protect = 0;
     DWORD to_protect = 0;
-    const auto from_changed = backend::protect(from, len, new_protect, &from_protect);
-    const auto to_changed = backend::protect(to, len, new_protect, &to_protect);
+
+    if (!backend::protect(from, from_len, new_protect, &from_protect)) {
+        return std::unexpected{OsError::FAILED_TO_PROTECT};
+    }
+
+    // From here a thread may already have faulted on "from" and be handled after the window.
+    trap_guard.disposition = Disposition::CLOSE_WITHOUT_MAPPINGS;
+
+    if (!backend::protect(to, to_len, new_protect, &to_protect)) {
+        backend::protect(from, from_len, from_protect, &from_protect);
+        return std::unexpected{OsError::FAILED_TO_PROTECT};
+    }
+
+    trap_guard.disposition = Disposition::CLOSE;
 
     if (run_fn) {
         run_fn();
     }
 
-    if (to_changed) {
-        backend::protect(to, len, to_protect, &to_protect);
+    // run_fn already wrote the bytes, so this is a success either way. If the old protection can't be restored, fall
+    // back to RWX rather than leave code non-executable.
+    DWORD ignored = 0;
+
+    if (!backend::protect(to, to_len, to_protect, &ignored)) {
+        backend::protect(to, to_len, PAGE_EXECUTE_READWRITE, &ignored);
     }
 
-    if (from_changed) {
-        backend::protect(from, len, from_protect, &from_protect);
+    if (!backend::protect(from, from_len, from_protect, &ignored)) {
+        backend::protect(from, from_len, PAGE_EXECUTE_READWRITE, &ignored);
     }
+
+    return {};
 }
 
 void fix_ip(ThreadContext thread_ctx, uint8_t* old_ip, uint8_t* new_ip) {

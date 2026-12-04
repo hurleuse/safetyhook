@@ -141,3 +141,65 @@ TEST(MidHook, MidHookEnableAndDisable) {
     EXPECT_EQ(add_42(1), 43);
     EXPECT_EQ(add_42(2), 44);
 }
+
+#if SAFETYHOOK_ARCH_X86_64 && SAFETYHOOK_OS_WINDOWS
+namespace {
+constexpr unsigned long long kDirectionFlag = 0x400;
+volatile int g_df_seen_in_callback = -1;
+} // namespace
+
+#ifdef _MSC_VER
+#include <intrin.h>
+
+static unsigned long long read_flags() {
+    return __readeflags();
+}
+
+static void write_flags(unsigned long long value) {
+    __writeeflags(value);
+}
+#else
+// gcc (mingw) has no __readeflags; it only exposes the builtins.
+static unsigned long long read_flags() {
+    return __builtin_ia32_readeflags_u64();
+}
+
+static void write_flags(unsigned long long value) {
+    __builtin_ia32_writeeflags_u64(value);
+}
+#endif
+
+// The Windows x64 ABI requires DF=0 on entry to any function, so the stub must clear it before calling the callback.
+TEST(MidHook, CallbackRunsWithDirectionFlagClear) {
+    struct Target {
+        SAFETYHOOK_NOINLINE static int SAFETYHOOK_FASTCALL add_42(int a) { return a + 42; }
+    };
+
+    using Add42Fn = int(SAFETYHOOK_FASTCALL*)(int);
+    Add42Fn volatile add_42 = Target::add_42;
+
+    struct Hook {
+        static void on_hit(SafetyHookContext& ctx) {
+            g_df_seen_in_callback = (read_flags() & kDirectionFlag) ? 1 : 0;
+            // The saved flags must still be the caller's flags (DF=1) so they are restored on exit.
+            if (!(ctx.rflags & kDirectionFlag)) {
+                g_df_seen_in_callback = 2;
+            }
+        }
+    };
+
+    auto hook_result = SafetyHookMid::create(Target::add_42, Hook::on_hit);
+    ASSERT_TRUE(hook_result.has_value());
+    auto hook = std::move(*hook_result);
+
+    g_df_seen_in_callback = -1;
+    write_flags(read_flags() | kDirectionFlag);
+    const int result = add_42(1);
+    const bool df_after = (read_flags() & kDirectionFlag) != 0;
+    write_flags(read_flags() & ~kDirectionFlag);
+
+    EXPECT_EQ(result, 43);
+    EXPECT_EQ(g_df_seen_in_callback, 0) << "callback entered with DF=1 (or saved rflags lost DF)";
+    EXPECT_TRUE(df_after) << "caller's DF must be restored on exit";
+}
+#endif

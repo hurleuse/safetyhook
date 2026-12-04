@@ -1,5 +1,6 @@
 set(SAFETYHOOK_TEST_SOURCES
     allocator.cpp
+    error_names.cpp
     inline_hook.cpp
     inline_hook.x86_64.cpp
     main.cpp
@@ -8,6 +9,12 @@ set(SAFETYHOOK_TEST_SOURCES
     vmt_hook.cpp
     vmt_targets.cpp
 )
+
+# These tests fault on purpose and observe it with SEH (__try/__except), which MinGW's g++ does not support.
+# MSVC is also true for clang-cl.
+if(WIN32 AND MSVC)
+    list(APPEND SAFETYHOOK_TEST_SOURCES trap.windows.cpp)
+endif()
 
 add_executable(safetyhook-test ${SAFETYHOOK_TEST_SOURCES})
 target_compile_features(safetyhook-test PRIVATE cxx_std_23)
