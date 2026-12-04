@@ -16,6 +16,7 @@ import std.compat;
 
 #include "safetyhook/allocator.hpp"
 #include "safetyhook/common.hpp"
+#include "safetyhook/os.hpp"
 #include "safetyhook/utility.hpp"
 
 namespace safetyhook {
@@ -33,6 +34,7 @@ public:
             UNSUPPORTED_INSTRUCTION_IN_TRAMPOLINE, ///< An unsupported instruction was found in the trampoline.
             FAILED_TO_UNPROTECT,                   ///< Failed to unprotect memory.
             NOT_ENOUGH_SPACE,                      ///< Not enough space to create the hook.
+            TARGET_MODIFIED,                       ///< The target bytes differ from what this hook expects.
         } type;
 
         /// @brief Extra information about the error.
@@ -40,6 +42,30 @@ public:
             Allocator::Error allocator_error; ///< Allocator error information.
             uint8_t* ip;                      ///< IP of the problematic instruction.
         };
+
+        /// @brief The name of the error type, for logs. Points to a string literal.
+        [[nodiscard]] const char* name() const noexcept {
+            switch (type) {
+            case BAD_ALLOCATION:
+                return "bad_allocation";
+            case FAILED_TO_DECODE_INSTRUCTION:
+                return "failed_to_decode_instruction";
+            case SHORT_JUMP_IN_TRAMPOLINE:
+                return "short_jump_in_trampoline";
+            case IP_RELATIVE_INSTRUCTION_OUT_OF_RANGE:
+                return "ip_relative_instruction_out_of_range";
+            case UNSUPPORTED_INSTRUCTION_IN_TRAMPOLINE:
+                return "unsupported_instruction_in_trampoline";
+            case FAILED_TO_UNPROTECT:
+                return "failed_to_unprotect";
+            case NOT_ENOUGH_SPACE:
+                return "not_enough_space";
+            case TARGET_MODIFIED:
+                return "target_modified";
+            }
+
+            return "unknown";
+        }
 
         /// @brief Create a BAD_ALLOCATION error.
         /// @param err The Allocator::Error that failed.
@@ -107,6 +133,16 @@ public:
         [[nodiscard]] static Error not_enough_space(uint8_t* ip) {
             Error error{};
             error.type = NOT_ENOUGH_SPACE;
+            error.ip = ip;
+            return error;
+        }
+
+        /// @brief Create a TARGET_MODIFIED error.
+        /// @param ip The address whose bytes changed.
+        /// @return The new TARGET_MODIFIED error.
+        [[nodiscard]] static Error target_modified(uint8_t* ip) {
+            Error error{};
+            error.type = TARGET_MODIFIED;
             error.ip = ip;
             return error;
         }
@@ -359,7 +395,12 @@ private:
     uint8_t* m_destination{};
     Allocation m_trampoline{};
     std::vector<uint8_t> m_original_bytes{};
+    std::vector<uint8_t> m_patch_bytes{}; // What enable() wrote over the target, used to detect third-party patches.
     uintptr_t m_trampoline_size{};
+    // Instruction boundaries of the stolen bytes: offset in the target -> offset in the trampoline. Relocated
+    // instructions can be longer than the originals, so a stopped thread cannot be moved by plain byte offset.
+    std::vector<IpMapping> m_ip_map{};
+    size_t m_relocated_size{}; // Bytes of the trampoline that replace the stolen bytes.
     std::recursive_mutex m_mutex{};
     bool m_enabled{};
     Type m_type{Type::Unset};
@@ -373,5 +414,6 @@ private:
 #endif
 
     void destroy();
+    void leak_trampoline();
 };
 } // namespace safetyhook

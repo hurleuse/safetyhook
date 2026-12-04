@@ -19,9 +19,23 @@ import std.compat;
 namespace safetyhook {
 
 /// @brief A MidHook destination function.
+/// @details Contract (x86_64 Windows stub; other targets are similar unless noted):
+/// - Called by the stub on the hooked thread, synchronously, with a Context holding the registers at the hook point.
+///   There is no locking: the function may run concurrently on several threads and must be thread-safe.
+/// - The stack is 16-byte aligned at the call with 32 bytes of shadow space, as the Windows x64 ABI requires.
+///   DF is cleared by the stub before the call (the caller's DF is restored from ctx.rflags on exit).
+/// - It must not throw: the stub has no unwind info, so exceptions cannot propagate through it. Stack walks that go
+///   through the stub also stop there.
+/// - It must not unhook or destroy its own MidHook, and must not block waiting for another thread to leave the hook.
+/// - Only the integer registers, rflags and the low 128 bits of xmm0-15 are saved and restored. YMM upper halves, ZMM,
+///   k-masks and MXCSR are NOT saved: do not run AVX/AVX-512 code in the callback unless it preserves them.
+/// - Non-volatile registers need not be preserved by the callback itself; the stub restores all of them from Context.
 using MidHookFn = void (*)(Context& ctx);
 
 /// @brief A mid function hook.
+/// @details See MidHookFn for what the destination may do. Lifetime: destroying or reset()ing the hook first restores
+/// the target bytes, then frees the stub. A thread already executing inside the stub or the callback at that moment is
+/// not waited for, so make sure no thread can be inside it before destroying the hook.
 class SAFETYHOOK_API MidHook final {
 public:
     /// @brief Error type for MidHook.
@@ -37,6 +51,38 @@ public:
             Allocator::Error allocator_error;    ///< Allocator error information.
             InlineHook::Error inline_hook_error; ///< InlineHook error information.
         };
+
+        /// @brief The name of the error, for logs. A BAD_INLINE_HOOK error also names the inner error. Points to a
+        /// string literal.
+        [[nodiscard]] const char* name() const noexcept {
+            switch (type) {
+            case BAD_ALLOCATION:
+                return "bad_allocation";
+            case BAD_INLINE_HOOK:
+                switch (inline_hook_error.type) {
+                case InlineHook::Error::BAD_ALLOCATION:
+                    return "bad_inline_hook:bad_allocation";
+                case InlineHook::Error::FAILED_TO_DECODE_INSTRUCTION:
+                    return "bad_inline_hook:failed_to_decode_instruction";
+                case InlineHook::Error::SHORT_JUMP_IN_TRAMPOLINE:
+                    return "bad_inline_hook:short_jump_in_trampoline";
+                case InlineHook::Error::IP_RELATIVE_INSTRUCTION_OUT_OF_RANGE:
+                    return "bad_inline_hook:ip_relative_instruction_out_of_range";
+                case InlineHook::Error::UNSUPPORTED_INSTRUCTION_IN_TRAMPOLINE:
+                    return "bad_inline_hook:unsupported_instruction_in_trampoline";
+                case InlineHook::Error::FAILED_TO_UNPROTECT:
+                    return "bad_inline_hook:failed_to_unprotect";
+                case InlineHook::Error::NOT_ENOUGH_SPACE:
+                    return "bad_inline_hook:not_enough_space";
+                case InlineHook::Error::TARGET_MODIFIED:
+                    return "bad_inline_hook:target_modified";
+                }
+
+                return "bad_inline_hook";
+            }
+
+            return "unknown";
+        }
 
         /// @brief Create a BAD_ALLOCATION error.
         /// @param err The Allocator::Error that failed.
@@ -117,7 +163,8 @@ public:
     MidHook(MidHook&& other) noexcept;
     MidHook& operator=(const MidHook&) = delete;
     MidHook& operator=(MidHook&& other) noexcept;
-    ~MidHook() = default;
+    /// @brief Destroys the hook: restores the target first, then frees the stub (or leaks both if unhooking fails).
+    ~MidHook();
 
     /// @brief Reset the hook.
     /// @details This will remove the hook and free the stub.
@@ -154,12 +201,15 @@ public:
     [[nodiscard]] bool enabled() const { return m_hook.enabled(); }
 
 private:
-    InlineHook m_hook{};
+    // Member order matters: members are destroyed in reverse order, so m_hook (which restores the target bytes) must be
+    // declared AFTER m_stub (which frees the stub the patched target jumps to).
     uint8_t* m_target{};
-    Allocation m_stub{};
     MidHookFn m_destination{};
+    Allocation m_stub{};
+    InlineHook m_hook{};
 
     std::expected<void, Error> setup(
         const std::shared_ptr<Allocator>& allocator, uint8_t* target, MidHookFn destination);
+    void destroy();
 };
 } // namespace safetyhook

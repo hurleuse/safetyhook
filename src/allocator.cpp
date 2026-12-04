@@ -138,7 +138,7 @@ void Allocator::internal_free(uint8_t* address, size_t size) {
     size = align_up(size, 2);
 
     for (const auto& allocation : m_memory) {
-        if (allocation->address > address || allocation->address + allocation->size < address) {
+        if (allocation->address > address || allocation->address + allocation->size <= address) {
             continue;
         }
 
