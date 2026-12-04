@@ -37,6 +37,27 @@ FetchContent_MakeAvailable(safetyhook)
 
 If you want SafetyHook to fetch [Zydis](https://github.com/zyantific/zydis) you must enable the CMake option `-DSAFETYHOOK_FETCH_ZYDIS=ON`.
 
+### Unhooking while threads are inside a hook
+
+Destroying a hook restores the target, but a thread that is already running the destination may still return into the trampoline (or, for a `MidHook`, the stub). To unhook safely while the target is still being called, count those threads with a `safetyhook::InFlight` and unhook with `reset_after`:
+
+```C++
+safetyhook::InFlight g_in_flight{};
+SafetyHookInline g_hook{};
+
+int hook_fn(int x) {
+    auto guard = g_in_flight.enter();
+    return g_hook.call<int>(x);
+}
+
+// Later, from a thread that is not inside hook_fn:
+if (!g_hook.reset_after(g_in_flight, std::chrono::seconds{1})) {
+    // Somebody was still inside after a second; the trampoline was leaked instead of freed.
+}
+```
+
+`reset_after` restores the target, waits for the counter to reach zero and only then frees the hook's memory; on timeout it leaks it on purpose. It cannot see a thread that entered the hook but has not reached `enter()` yet, or (for a `MidHook`) one that left the callback but is still running the stub's epilogue, so keep `enter()` first in the destination.
+
 ### ntdll backend (Windows)
 
 By default SafetyHook manages memory through the kernel32 wrappers (`VirtualAlloc`, `VirtualProtect`, `VirtualQuery`, ...). Some protectors (VMProtect, for example) watch or reject those calls. Enable `-DSAFETYHOOK_USE_NT_API=ON` to have SafetyHook call ntdll's `NtAllocateVirtualMemory`, `NtFreeVirtualMemory`, `NtProtectVirtualMemory`, `NtQueryVirtualMemory`, `RtlPcToFileHeader` and `Rtl{Add,Remove}VectoredExceptionHandler` directly. The exports are resolved from the loaded ntdll on first use with `GetModuleHandleW`/`GetProcAddress`; `GetSystemInfo` is still used for page size and address limits. The public API is unchanged.

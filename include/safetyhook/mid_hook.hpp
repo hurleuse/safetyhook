@@ -4,6 +4,7 @@
 #pragma once
 
 #ifndef SAFETYHOOK_USE_CXXMODULES
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #else
@@ -13,6 +14,7 @@ import std.compat;
 #include "safetyhook/allocator.hpp"
 #include "safetyhook/common.hpp"
 #include "safetyhook/context.hpp"
+#include "safetyhook/in_flight.hpp"
 #include "safetyhook/inline_hook.hpp"
 #include "safetyhook/utility.hpp"
 
@@ -171,6 +173,12 @@ public:
     /// @note This is called automatically in the destructor.
     void reset();
 
+    /// @brief Unhooks, waits for threads inside the hook to leave, then releases the stub and trampoline.
+    /// @details See InlineHook::reset_after. On timeout the stub and trampoline are leaked on purpose. A thread that
+    /// released its guard still runs the end of the stub and the relocated instructions afterwards; see InFlight.
+    /// @return true if the stub and trampoline were freed, false if they were leaked.
+    bool reset_after(InFlight& in_flight, std::chrono::milliseconds timeout);
+
     /// @brief Get a pointer to the target.
     /// @return A pointer to the target.
     [[nodiscard]] uint8_t* target() const { return m_target; }
@@ -211,5 +219,6 @@ private:
     std::expected<void, Error> setup(
         const std::shared_ptr<Allocator>& allocator, uint8_t* target, MidHookFn destination);
     void destroy();
+    void leak();
 };
 } // namespace safetyhook

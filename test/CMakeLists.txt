@@ -1,6 +1,7 @@
 set(SAFETYHOOK_TEST_SOURCES
     allocator.cpp
     error_names.cpp
+    in_flight.cpp
     inline_hook.cpp
     inline_hook.x86_64.cpp
     main.cpp

@@ -23,6 +23,9 @@ export {
     using safetyhook::create_vm;
     using safetyhook::create_vmt;
 
+    // in_flight.hpp
+    using safetyhook::InFlight;
+
     // inline_hook.hpp
     using safetyhook::InlineHook;
 

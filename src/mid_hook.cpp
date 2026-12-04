@@ -143,16 +143,33 @@ void MidHook::reset() {
     destroy();
 }
 
+bool MidHook::reset_after(InFlight& in_flight, std::chrono::milliseconds timeout) {
+    // Restore the target first so no new thread enters, then give the ones already inside time to leave.
+    const auto disabled = disable().has_value();
+    const auto drained = in_flight.wait_idle(timeout);
+    const auto safe_to_free = disabled && drained;
+
+    if (!safe_to_free) {
+        leak();
+    }
+
+    destroy();
+
+    return safe_to_free;
+}
+
+void MidHook::leak() {
+    // The target (or a thread still on its way out) can reach m_hook's trampoline and m_stub, so both stay mapped.
+    if (m_stub) {
+        [[maybe_unused]] auto* leaked = new Allocation{std::move(m_stub)};
+    }
+
+    m_hook.leak_trampoline();
+}
+
 void MidHook::destroy() {
-    const auto disable_result = disable();
-
-    if (!disable_result) {
-        // The target still jumps through m_hook's trampoline into m_stub, so both must stay mapped.
-        if (m_stub) {
-            [[maybe_unused]] auto* leaked = new Allocation{std::move(m_stub)};
-        }
-
-        m_hook.leak_trampoline();
+    if (!disable()) {
+        leak();
     }
 
     m_hook.reset();

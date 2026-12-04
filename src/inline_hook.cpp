@@ -231,6 +231,21 @@ void InlineHook::reset() {
     *this = {};
 }
 
+bool InlineHook::reset_after(InFlight& in_flight, std::chrono::milliseconds timeout) {
+    // Restore the target first so no new thread enters, then give the ones already inside time to leave.
+    const auto disabled = disable().has_value();
+    const auto drained = in_flight.wait_idle(timeout);
+    const auto safe_to_free = disabled && drained;
+
+    if (!safe_to_free) {
+        leak_trampoline();
+    }
+
+    reset();
+
+    return safe_to_free;
+}
+
 std::expected<void, InlineHook::Error> InlineHook::setup(
     const std::shared_ptr<Allocator>& allocator, uint8_t* target, uint8_t* destination) {
     m_target = target;
