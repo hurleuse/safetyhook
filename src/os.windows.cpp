@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <array>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -22,6 +24,45 @@
 #include "safetyhook/os.hpp"
 
 namespace safetyhook {
+namespace {
+constexpr DWORD READABLE_PROTECTION = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                                      PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+constexpr DWORD WRITABLE_PROTECTION = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+constexpr DWORD EXECUTABLE_PROTECTION =
+    PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+
+/// Whether every committed region overlapping [address, address + size) has one of the protections in
+/// "required". Unlike IsBadReadPtr/IsBadWritePtr this never touches the memory, so it can't consume a guard
+/// page or race with other threads writing to it.
+bool range_has_protection(uint8_t* address, size_t size, DWORD required) {
+    const auto begin = reinterpret_cast<uintptr_t>(address);
+    const auto end = begin + size;
+
+    if (end < begin) {
+        return false;
+    }
+
+    for (auto cursor = begin; cursor < end;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+
+        if (VirtualQuery(reinterpret_cast<void*>(cursor), &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT ||
+            (mbi.Protect & PAGE_GUARD) != 0 || (mbi.Protect & required) == 0) {
+            return false;
+        }
+
+        const auto region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+
+        if (region_end <= cursor) {
+            return false;
+        }
+
+        cursor = region_end;
+    }
+
+    return true;
+}
+} // namespace
+
 std::expected<uint8_t*, OsError> vm_allocate(uint8_t* address, size_t size, VmAccess access) {
     DWORD protect = 0;
 
@@ -87,9 +128,9 @@ std::expected<VmBasicInfo, OsError> vm_query(uint8_t* address) {
     }
 
     VmAccess access{};
-    access.read = (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0;
-    access.write = (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0;
-    access.execute = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0;
+    access.read = (mbi.Protect & READABLE_PROTECTION) != 0;
+    access.write = (mbi.Protect & WRITABLE_PROTECTION) != 0;
+    access.execute = (mbi.Protect & EXECUTABLE_PROTECTION) != 0;
 
     VmBasicInfo info{};
     // Free memory has no allocation base; report the queried page instead.
@@ -102,11 +143,11 @@ std::expected<VmBasicInfo, OsError> vm_query(uint8_t* address) {
 }
 
 bool vm_is_readable(uint8_t* address, size_t size) {
-    return IsBadReadPtr(address, size) == FALSE;
+    return range_has_protection(address, size, READABLE_PROTECTION);
 }
 
 bool vm_is_writable(uint8_t* address, size_t size) {
-    return IsBadWritePtr(address, size) == FALSE;
+    return range_has_protection(address, size, WRITABLE_PROTECTION);
 }
 
 bool vm_is_executable(uint8_t* address) {
@@ -269,12 +310,43 @@ void find_me() {
 
 static std::mutex virtual_protect_mutex;
 
+/// trap_threads makes the patched pages non-executable so other threads fault into the trap handler instead of
+/// running half-written code. Pages holding code that the patching thread or the exception dispatcher needs
+/// must stay executable, or the thread faults on them and never gets to restore the protection:
+///  - safetyhook itself (trap_threads, the trap handler).
+///  - ntdll as a whole. Its syscall stubs are packed together, so the page of nearly any commonly hooked Nt*
+///    function also holds NtProtectVirtualMemory and NtContinue (which resumes a thread after the trap handler
+///    returns), and exception dispatch, heap and lock code live there too.
+///  - The code VirtualProtect runs through before it reaches ntdll: the kernel32 stub and the kernelbase
+///    implementation.
+static bool must_stay_executable(
+    uint8_t* address, size_t len, const MEMORY_BASIC_INFORMATION& mbi, const MEMORY_BASIC_INFORMATION& self_mbi) {
+    if (mbi.AllocationBase == self_mbi.AllocationBase || mbi.AllocationBase == GetModuleHandleW(L"ntdll.dll")) {
+        return true;
+    }
+
+    auto* kernelbase = GetModuleHandleW(L"kernelbase.dll");
+    auto resolve = [kernelbase](const char* name) -> const uint8_t* {
+        return kernelbase != nullptr ? reinterpret_cast<const uint8_t*>(GetProcAddress(kernelbase, name)) : nullptr;
+    };
+    const std::array<const uint8_t*, 3> protect_call_path{
+        reinterpret_cast<const uint8_t*>(&VirtualProtect), resolve("VirtualProtect"), resolve("VirtualProtectEx")};
+
+    const auto page_size = system_info().page_size;
+    const auto* page_start = align_down(address, page_size);
+    const auto* page_end = align_up(address + len, page_size);
+
+    // These are entry points, not ranges; assume the first 0x20 bytes are what matters.
+    return std::ranges::any_of(protect_call_path,
+        [&](const uint8_t* entry) { return entry != nullptr && entry < page_end && entry + 0x20 > page_start; });
+}
+
 void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn) {
-    MEMORY_BASIC_INFORMATION find_me_mbi{};
+    MEMORY_BASIC_INFORMATION self_mbi{};
     MEMORY_BASIC_INFORMATION from_mbi{};
     MEMORY_BASIC_INFORMATION to_mbi{};
 
-    VirtualQuery(reinterpret_cast<void*>(find_me), &find_me_mbi, sizeof(find_me_mbi));
+    VirtualQuery(reinterpret_cast<void*>(find_me), &self_mbi, sizeof(self_mbi));
     VirtualQuery(from, &from_mbi, sizeof(from_mbi));
     VirtualQuery(to, &to_mbi, sizeof(to_mbi));
 
@@ -282,19 +354,9 @@ void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<vo
         return;
     }
 
-    auto new_protect = PAGE_READWRITE;
+    DWORD new_protect = PAGE_READWRITE;
 
-    if (from_mbi.AllocationBase == find_me_mbi.AllocationBase || to_mbi.AllocationBase == find_me_mbi.AllocationBase) {
-        new_protect = PAGE_EXECUTE_READWRITE;
-    }
-
-    auto si = system_info();
-    auto* from_page_start = align_down(from, si.page_size);
-    auto* from_page_end = align_up(from + len, si.page_size);
-    auto* vp_start = reinterpret_cast<uint8_t*>(&VirtualProtect);
-    auto* vp_end = vp_start + 0x20;
-
-    if (!(from_page_end < vp_start || vp_end < from_page_start)) {
+    if (must_stay_executable(from, len, from_mbi, self_mbi) || must_stay_executable(to, len, to_mbi, self_mbi)) {
         new_protect = PAGE_EXECUTE_READWRITE;
     }
 
@@ -311,18 +373,23 @@ void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<vo
     // Make sure we aren't working on a different address in the same memory page on a different thread.
     std::scoped_lock vp_lock{virtual_protect_mutex};
 
-    DWORD from_protect;
-    DWORD to_protect;
-
-    VirtualProtect(from, len, new_protect, &from_protect);
-    VirtualProtect(to, len, new_protect, &to_protect);
+    // Only restore what was actually changed; a failed call leaves the old protection unset.
+    DWORD from_protect = 0;
+    DWORD to_protect = 0;
+    const auto from_changed = VirtualProtect(from, len, new_protect, &from_protect) != FALSE;
+    const auto to_changed = VirtualProtect(to, len, new_protect, &to_protect) != FALSE;
 
     if (run_fn) {
         run_fn();
     }
 
-    VirtualProtect(to, len, to_protect, &to_protect);
-    VirtualProtect(from, len, from_protect, &from_protect);
+    if (to_changed) {
+        VirtualProtect(to, len, to_protect, &to_protect);
+    }
+
+    if (from_changed) {
+        VirtualProtect(from, len, from_protect, &from_protect);
+    }
 }
 
 void fix_ip(ThreadContext thread_ctx, uint8_t* old_ip, uint8_t* new_ip) {
