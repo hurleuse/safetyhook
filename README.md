@@ -75,9 +75,49 @@ Never call `reset_after` from inside the hook it removes: it would wait for its 
 
 ### ntdll backend (Windows)
 
-By default SafetyHook manages memory through the kernel32 wrappers (`VirtualAlloc`, `VirtualProtect`, `VirtualQuery`, ...). Some protectors (VMProtect, for example) watch or reject those calls. Enable `-DSAFETYHOOK_USE_NT_API=ON` to have SafetyHook call ntdll's `NtAllocateVirtualMemory`, `NtFreeVirtualMemory`, `NtProtectVirtualMemory`, `NtQueryVirtualMemory`, `RtlPcToFileHeader` and `Rtl{Add,Remove}VectoredExceptionHandler` directly. The exports are resolved from the loaded ntdll on first use with `GetModuleHandleW`/`GetProcAddress`; `GetSystemInfo` is still used for page size and address limits. The public API is unchanged.
+On Windows SafetyHook reaches the OS through ntdll only (`NtAllocateVirtualMemory`, `NtProtectVirtualMemory`, `NtQueryVirtualMemory`, `NtGetNextThread`, ...). There is no kernel32 path any more and nothing to switch on: the `SAFETYHOOK_USE_NT_API` option is gone.
 
-With the amalgamated build, define `SAFETYHOOK_USE_NT_API=1` when compiling `safetyhook.cpp`.
+The library links ntdll's import library. The CMake target takes care of it. With the amalgamated build, MSVC and clang-cl pick it up from a `#pragma comment(lib, "ntdll.lib")` in `safetyhook.cpp`; with MinGW add `-lntdll`.
+
+#### Helpers for your own code
+
+The wrappers SafetyHook itself uses are public in `safetyhook/nt.hpp` (included by `safetyhook.hpp`), in `safetyhook::nt`. Use them in the code around your hooks so that everything goes through the same layer:
+
+| Instead of | Use |
+| --- | --- |
+| `VirtualAlloc` | `nt::allocate_virtual_memory` (`Allocator` for memory near an address) |
+| `VirtualFree` | `nt::free_virtual_memory` |
+| `VirtualProtect` | `nt::protect_virtual_memory` (or `unprotect`) |
+| `VirtualQuery` | `nt::query_virtual_memory` |
+| `FlushInstructionCache` | `nt::flush_instruction_cache` |
+| `GetSystemInfo` | `system_info` |
+| `GetModuleHandle(nullptr)` | `nt::process_image_base` |
+| `GetModuleHandleW(name)` | `nt::module_handle` |
+| `GetModuleHandleEx` with `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` | `nt::image_base` |
+| `GetProcAddress` | `nt::procedure_address` |
+| `CreateToolhelp32Snapshot` + `OpenThread` | `nt::for_each_other_thread` |
+| `SuspendThread`, `ResumeThread` | `nt::suspend_thread`, `nt::resume_thread` |
+| `GetThreadContext`, `SetThreadContext` | `nt::get_context_thread`, `nt::set_context_thread` |
+| `AddVectoredExceptionHandler`, `RemoveVectoredExceptionHandler` | `nt::add_vectored_exception_handler`, `nt::remove_vectored_exception_handler` |
+
+They act on the current process and take the same `PAGE_*`, `MEM_*` and `THREAD_*` constants as the functions they replace (the header doesn't include `<Windows.h>`; include it for the constants). Everything that can fail returns a `std::expected` that carries the `NTSTATUS`, and is `[[nodiscard]]`:
+
+```C++
+namespace nt = safetyhook::nt;
+
+auto* user32 = nt::module_handle(L"user32.dll").value_or(nullptr);
+auto* peek_message = nt::procedure_address(user32, "PeekMessageW").value_or(nullptr);
+
+if (auto old_protect = nt::protect_virtual_memory(address, size, PAGE_EXECUTE_READWRITE)) {
+    std::memcpy(address, patch, size);
+    (void)nt::flush_instruction_cache(address, size);
+    (void)nt::protect_virtual_memory(address, size, *old_protect);
+} else {
+    log("NtProtectVirtualMemory failed: {:#x}", static_cast<uint32_t>(old_protect.error()));
+}
+```
+
+The C++ standard library is not part of this: `std::mutex`, `std::chrono` and `std::this_thread`, which the hooks use, do whatever your toolchain's runtime does.
 
 ## Usage
 

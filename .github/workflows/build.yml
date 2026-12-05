@@ -27,7 +27,7 @@ jobs:
           clang-format-22 --dry-run --Werror -style=file "${files[@]}"
 
   build:
-    name: ${{matrix.os}} ${{matrix.arch}} ${{matrix.compiler}} ${{matrix.build_type}}${{matrix.nt_api == 'ON' && ' nt-api' || ''}}
+    name: ${{matrix.os}} ${{matrix.arch}} ${{matrix.compiler}} ${{matrix.build_type}}
     runs-on: ${{matrix.os}}
     needs: formatting
     strategy:
@@ -111,45 +111,6 @@ jobs:
             compiler: mingw
             build_type: Release
             build_examples: OFF
-            msystem: MINGW32
-            mingw_package_prefix: mingw-w64-i686
-            configure_args: -G Ninja -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
-          - os: windows-2022
-            arch: x64
-            compiler: msvc
-            build_type: Release
-            build_examples: ON
-            nt_api: ON
-            configure_args: -A x64
-          - os: windows-2022
-            arch: Win32
-            compiler: msvc
-            build_type: Release
-            build_examples: ON
-            nt_api: ON
-            configure_args: -A Win32
-          - os: windows-2022
-            arch: x64
-            compiler: clang-cl
-            build_type: Release
-            build_examples: ON
-            nt_api: ON
-            configure_args: -A x64 -T ClangCL
-          - os: windows-2022
-            arch: x64
-            compiler: mingw
-            build_type: Release
-            build_examples: OFF
-            nt_api: ON
-            msystem: MINGW64
-            mingw_package_prefix: mingw-w64-x86_64
-            configure_args: -G Ninja -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
-          - os: windows-2022
-            arch: x86
-            compiler: mingw
-            build_type: Release
-            build_examples: OFF
-            nt_api: ON
             msystem: MINGW32
             mingw_package_prefix: mingw-w64-i686
             configure_args: -G Ninja -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
@@ -240,13 +201,13 @@ jobs:
       - name: Configure
         if: matrix.compiler != 'mingw'
         run: |
-          cmake -B build ${{matrix.configure_args}} -DCMAKE_BUILD_TYPE=${{matrix.build_type}} -DSAFETYHOOK_FETCH_ZYDIS=ON -DSAFETYHOOK_BUILD_EXAMPLES=${{matrix.build_examples}} -DSAFETYHOOK_BUILD_TEST=ON -DSAFETYHOOK_AMALGAMATE=ON -DSAFETYHOOK_USE_NT_API=${{matrix.nt_api || 'OFF'}} .
+          cmake -B build ${{matrix.configure_args}} -DCMAKE_BUILD_TYPE=${{matrix.build_type}} -DSAFETYHOOK_FETCH_ZYDIS=ON -DSAFETYHOOK_BUILD_EXAMPLES=${{matrix.build_examples}} -DSAFETYHOOK_BUILD_TEST=ON -DSAFETYHOOK_AMALGAMATE=ON .
 
       - name: Configure
         if: matrix.compiler == 'mingw'
         shell: msys2 {0}
         run: |
-          cmake -B build ${{matrix.configure_args}} -DCMAKE_BUILD_TYPE=${{matrix.build_type}} -DSAFETYHOOK_FETCH_ZYDIS=ON -DSAFETYHOOK_BUILD_EXAMPLES=${{matrix.build_examples}} -DSAFETYHOOK_BUILD_TEST=ON -DSAFETYHOOK_AMALGAMATE=ON -DSAFETYHOOK_USE_NT_API=${{matrix.nt_api || 'OFF'}} .
+          cmake -B build ${{matrix.configure_args}} -DCMAKE_BUILD_TYPE=${{matrix.build_type}} -DSAFETYHOOK_FETCH_ZYDIS=ON -DSAFETYHOOK_BUILD_EXAMPLES=${{matrix.build_examples}} -DSAFETYHOOK_BUILD_TEST=ON -DSAFETYHOOK_AMALGAMATE=ON .
 
       - name: Build
         if: matrix.compiler != 'mingw'

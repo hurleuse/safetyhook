@@ -27,26 +27,28 @@ struct CodePage {
     uint8_t* code{};
 
     CodePage() {
-        code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        code =
+            safetyhook::nt::allocate_virtual_memory(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+                .value_or(nullptr);
         constexpr uint8_t bytes[] = {
             0xB8, 0x2A, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3};
         std::memset(code, 0xCC, 0x1000);
         std::memcpy(code, bytes, sizeof(bytes));
-        FlushInstructionCache(GetCurrentProcess(), code, 0x1000);
+        (void)safetyhook::nt::flush_instruction_cache(code, 0x1000);
     }
 
-    ~CodePage() { VirtualFree(code, 0, MEM_RELEASE); }
+    ~CodePage() { (void)safetyhook::nt::free_virtual_memory(code, 0, MEM_RELEASE); }
 
     CodePage(const CodePage&) = delete;
     CodePage& operator=(const CodePage&) = delete;
 
     [[nodiscard]] int call() const { return reinterpret_cast<int (*)()>(code)(); }
-    void decommit() const { VirtualFree(code, 0x1000, MEM_DECOMMIT); }
+    void decommit() const { (void)safetyhook::nt::free_virtual_memory(code, 0x1000, MEM_DECOMMIT); }
 };
 
 bool is_committed(const void* address) {
-    MEMORY_BASIC_INFORMATION mbi{};
-    return VirtualQuery(address, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT;
+    const auto memory = safetyhook::nt::query_virtual_memory(address);
+    return memory && memory->state == MEM_COMMIT;
 }
 
 // A private allocator is released once nothing references it, so a freed stub becomes uncommitted. The stub is the
@@ -220,7 +222,7 @@ TEST(AnyThreadExecutingIn, SeesAThreadSpinningInsideTheRange) {
     CodePage page;
     page.code[0x100] = 0xEB; // jmp $
     page.code[0x101] = 0xFE;
-    FlushInstructionCache(GetCurrentProcess(), page.code, 0x1000);
+    (void)safetyhook::nt::flush_instruction_cache(page.code, 0x1000);
 
     auto* spinner =
         CreateThread(nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(page.code + 0x100), nullptr, 0, nullptr);

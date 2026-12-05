@@ -37,7 +37,8 @@ bool same_page(const void* a, const void* b) {
 }
 
 uint8_t* ntdll_export(const char* name) {
-    return reinterpret_cast<uint8_t*>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), name)));
+    const auto ntdll = nt::module_handle(L"ntdll.dll");
+    return ntdll ? static_cast<uint8_t*>(nt::procedure_address(*ntdll, name).value_or(nullptr)) : nullptr;
 }
 
 SafetyHookInline g_yield_hook;
@@ -132,9 +133,9 @@ TEST(OsWindows, AccessChecksRejectGuardPagesWithoutTouchingThem) {
     EXPECT_FALSE(vm_is_writable(page, 1));
 
     // The check must not have consumed the guard page.
-    MEMORY_BASIC_INFORMATION mbi{};
-    ASSERT_NE(VirtualQuery(page, &mbi, sizeof(mbi)), 0u);
-    EXPECT_NE(mbi.Protect & PAGE_GUARD, 0u);
+    const auto memory = nt::query_virtual_memory(page);
+    ASSERT_TRUE(memory.has_value());
+    EXPECT_NE(memory->protect & PAGE_GUARD, 0u);
 
     vm_free(page);
 }
@@ -156,6 +157,18 @@ TEST(OsWindows, CopyOnWritePagesAreWritable) {
 
     UnmapViewOfFile(view);
     CloseHandle(mapping);
+}
+
+TEST(OsWindows, SystemInfoMatchesGetSystemInfo) {
+    SYSTEM_INFO expected{};
+    GetSystemInfo(&expected);
+
+    const auto info = system_info();
+
+    EXPECT_EQ(info.page_size, expected.dwPageSize);
+    EXPECT_EQ(info.allocation_granularity, expected.dwAllocationGranularity);
+    EXPECT_EQ(info.min_address, static_cast<uint8_t*>(expected.lpMinimumApplicationAddress));
+    EXPECT_EQ(info.max_address, static_cast<uint8_t*>(expected.lpMaximumApplicationAddress));
 }
 
 TEST(OsWindows, ZeroSizedAccessChecksSucceed) {

@@ -7,6 +7,7 @@ set(SAFETYHOOK_TEST_SOURCES
     main.cpp
     mid_hook.cpp
     mid_hook_lifetime.cpp
+    nt.windows.cpp
     os.windows.cpp
     vmt_hook.cpp
     vmt_targets.cpp
@@ -34,10 +35,7 @@ if(SAFETYHOOK_AMALGAMATE)
     target_link_libraries(safetyhook-test-amalgamated PRIVATE Zydis GTest::gtest xbyak::xbyak)
     if(WIN32)
         target_compile_definitions(safetyhook-test-amalgamated PRIVATE NOMINMAX=1)
-
-        if(SAFETYHOOK_USE_NT_API)
-            target_compile_definitions(safetyhook-test-amalgamated PRIVATE SAFETYHOOK_USE_NT_API=1)
-        endif()
+        target_link_libraries(safetyhook-test-amalgamated PRIVATE ntdll)
     endif()
     safetyhook_enable_strict_warnings(safetyhook-test-amalgamated PRIVATE)
     add_dependencies(safetyhook-test-amalgamated safetyhook-amalgamate)

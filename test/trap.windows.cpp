@@ -17,16 +17,17 @@ struct Pages {
     uint8_t* to{};
 
     Pages(DWORD from_protect, DWORD to_protect) {
-        from = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-        to = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-        DWORD old{};
-        VirtualProtect(from, 0x1000, from_protect, &old);
-        VirtualProtect(to, 0x1000, to_protect, &old);
+        from = safetyhook::nt::allocate_virtual_memory(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                   .value_or(nullptr);
+        to = safetyhook::nt::allocate_virtual_memory(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                 .value_or(nullptr);
+        (void)safetyhook::nt::protect_virtual_memory(from, 0x1000, from_protect);
+        (void)safetyhook::nt::protect_virtual_memory(to, 0x1000, to_protect);
     }
 
     ~Pages() {
-        VirtualFree(from, 0, MEM_RELEASE);
-        VirtualFree(to, 0, MEM_RELEASE);
+        (void)safetyhook::nt::free_virtual_memory(from, 0, MEM_RELEASE);
+        (void)safetyhook::nt::free_virtual_memory(to, 0, MEM_RELEASE);
     }
 
     Pages(const Pages&) = delete;
@@ -123,26 +124,28 @@ TEST(TrapThreads, ExecuteFaultOnNonExecutableFormerTrapPageReachesSeh) {
 }
 
 TEST(TrapThreads, FailsWithoutRunningWhenFromIsNotCommitted) {
-    auto* reserved = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_RESERVE, PAGE_NOACCESS));
+    auto* reserved =
+        safetyhook::nt::allocate_virtual_memory(nullptr, 0x1000, MEM_RESERVE, PAGE_NOACCESS).value_or(nullptr);
     Pages pages{PAGE_READWRITE, PAGE_READWRITE};
     bool ran = false;
 
     auto result = safetyhook::trap_threads(reserved, pages.to, 8, [&ran] { ran = true; });
 
-    VirtualFree(reserved, 0, MEM_RELEASE);
+    (void)safetyhook::nt::free_virtual_memory(reserved, 0, MEM_RELEASE);
 
     EXPECT_FALSE(result.has_value());
     EXPECT_FALSE(ran);
 }
 
 TEST(TrapThreads, FailsWithoutRunningWhenToIsNotCommitted) {
-    auto* reserved = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_RESERVE, PAGE_NOACCESS));
+    auto* reserved =
+        safetyhook::nt::allocate_virtual_memory(nullptr, 0x1000, MEM_RESERVE, PAGE_NOACCESS).value_or(nullptr);
     Pages pages{PAGE_READWRITE, PAGE_READWRITE};
     bool ran = false;
 
     auto result = safetyhook::trap_threads(pages.from, reserved, 8, [&ran] { ran = true; });
 
-    VirtualFree(reserved, 0, MEM_RELEASE);
+    (void)safetyhook::nt::free_virtual_memory(reserved, 0, MEM_RELEASE);
 
     EXPECT_FALSE(result.has_value());
     EXPECT_FALSE(ran);
@@ -155,17 +158,19 @@ struct CodePage {
     uint8_t* code{};
 
     CodePage() {
-        code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        code =
+            safetyhook::nt::allocate_virtual_memory(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+                .value_or(nullptr);
         const uint8_t bytes[] = {
             0xB8, 0x2A, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3};
         memset(code, 0xCC, 0x1000);
         memcpy(code, bytes, sizeof(bytes));
-        FlushInstructionCache(GetCurrentProcess(), code, 0x1000);
+        (void)safetyhook::nt::flush_instruction_cache(code, 0x1000);
     }
 
-    ~CodePage() { VirtualFree(code, 0, MEM_RELEASE); }
+    ~CodePage() { (void)safetyhook::nt::free_virtual_memory(code, 0, MEM_RELEASE); }
 
-    void decommit() const { VirtualFree(code, 0x1000, MEM_DECOMMIT); }
+    void decommit() const { (void)safetyhook::nt::free_virtual_memory(code, 0x1000, MEM_DECOMMIT); }
 
     CodePage(const CodePage&) = delete;
     CodePage& operator=(const CodePage&) = delete;
@@ -213,9 +218,9 @@ TEST(InlineHookTrap, DisableReportsErrorAndKeepsTrampolineWhenTargetCannotBeRest
     // The target still jumps into the trampoline, so destroying the hook must not free it.
     hook->reset();
 
-    MEMORY_BASIC_INFORMATION mbi{};
-    ASSERT_NE(VirtualQuery(trampoline, &mbi, sizeof(mbi)), 0u);
-    EXPECT_EQ(mbi.State, static_cast<DWORD>(MEM_COMMIT));
+    const auto memory = safetyhook::nt::query_virtual_memory(trampoline);
+    ASSERT_TRUE(memory.has_value());
+    EXPECT_EQ(memory->state, static_cast<uint32_t>(MEM_COMMIT));
 }
 
 namespace {
@@ -223,7 +228,7 @@ namespace {
 // Writes `bytes` into the (RWX) test page the way a third-party hooker would, bypassing SafetyHook.
 void poke(uint8_t* where, std::initializer_list<uint8_t> bytes) {
     std::copy(bytes.begin(), bytes.end(), where);
-    FlushInstructionCache(GetCurrentProcess(), where, bytes.size());
+    (void)safetyhook::nt::flush_instruction_cache(where, bytes.size());
 }
 
 } // namespace
@@ -293,10 +298,11 @@ TEST(InlineHookTarget, ReturnFollowedByInt3PaddingIsHookable) {
 }
 
 TEST(InlineHookTarget, FunctionEndingAtTheLastReadableByteOfAPageIsHookable) {
-    auto* base = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    auto* base =
+        safetyhook::nt::allocate_virtual_memory(nullptr, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+            .value_or(nullptr);
     ASSERT_NE(base, nullptr);
-    DWORD old{};
-    ASSERT_TRUE(VirtualProtect(base + 0x1000, 0x1000, PAGE_NOACCESS, &old));
+    ASSERT_TRUE(safetyhook::nt::protect_virtual_memory(base + 0x1000, 0x1000, PAGE_NOACCESS).has_value());
 
     auto* code = base + 0x1000 - 6;
     poke(code, {0x90, 0x90, 0x90, 0x90, 0x90, 0xC3});
@@ -305,7 +311,7 @@ TEST(InlineHookTarget, FunctionEndingAtTheLastReadableByteOfAPageIsHookable) {
     EXPECT_TRUE(hook.has_value());
 
     hook->reset();
-    VirtualFree(base, 0, MEM_RELEASE);
+    (void)safetyhook::nt::free_virtual_memory(base, 0, MEM_RELEASE);
 }
 
 TEST(InlineHookTarget, ReturnFollowedByLeaPaddingIsHookable) {
@@ -451,7 +457,7 @@ TEST(MidHookTrap, ResetKeepsStubAndTrampolineWhenDisableFails) {
 
     allocator.reset();
 
-    MEMORY_BASIC_INFORMATION mbi{};
-    ASSERT_NE(VirtualQuery(stub_slot, &mbi, sizeof(mbi)), 0u);
-    EXPECT_EQ(mbi.State, static_cast<DWORD>(MEM_COMMIT));
+    const auto memory = safetyhook::nt::query_virtual_memory(stub_slot);
+    ASSERT_TRUE(memory.has_value());
+    EXPECT_EQ(memory->state, static_cast<uint32_t>(MEM_COMMIT));
 }

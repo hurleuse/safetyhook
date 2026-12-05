@@ -37,14 +37,16 @@ TEST(Allocator, AllocateNearUsesAlignedBlockInsideUnalignedFreeRegion) {
     constexpr size_t KB = 1024;
 
     // Find 2 MB of free address space.
-    auto* base = static_cast<uint8_t*>(VirtualAlloc(nullptr, 2048 * KB, MEM_RESERVE, PAGE_NOACCESS));
+    auto* base =
+        safetyhook::nt::allocate_virtual_memory(nullptr, 2048 * KB, MEM_RESERVE, PAGE_NOACCESS).value_or(nullptr);
     ASSERT_NE(base, nullptr);
-    VirtualFree(base, 0, MEM_RELEASE);
+    (void)safetyhook::nt::free_virtual_memory(base, 0, MEM_RELEASE);
 
     // [base, base+1028K) reserved, [base+1028K, base+1152K) free, [base+1152K, base+2048K) reserved:
     // the free region starts 4 KB past a 64 KB boundary and holds the aligned block [base+1088K, base+1152K).
-    auto* low = VirtualAlloc(base, 1028 * KB, MEM_RESERVE, PAGE_NOACCESS);
-    auto* high = VirtualAlloc(base + 1152 * KB, 896 * KB, MEM_RESERVE, PAGE_NOACCESS);
+    auto* low = safetyhook::nt::allocate_virtual_memory(base, 1028 * KB, MEM_RESERVE, PAGE_NOACCESS).value_or(nullptr);
+    auto* high = safetyhook::nt::allocate_virtual_memory(base + 1152 * KB, 896 * KB, MEM_RESERVE, PAGE_NOACCESS)
+                     .value_or(nullptr);
     ASSERT_EQ(low, base);
     ASSERT_EQ(high, base + 1152 * KB);
 
@@ -56,8 +58,8 @@ TEST(Allocator, AllocateNearUsesAlignedBlockInsideUnalignedFreeRegion) {
         EXPECT_EQ(allocation->data(), base + 1088 * KB);
     }
 
-    VirtualFree(low, 0, MEM_RELEASE);
-    VirtualFree(high, 0, MEM_RELEASE);
+    (void)safetyhook::nt::free_virtual_memory(low, 0, MEM_RELEASE);
+    (void)safetyhook::nt::free_virtual_memory(high, 0, MEM_RELEASE);
 }
 #endif
 
@@ -78,17 +80,18 @@ class Window {
 public:
     Window() {
         // Find a free 2 MiB range, then give it back and re-reserve pieces of it at exact addresses.
-        auto* p = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x200000, MEM_RESERVE, PAGE_NOACCESS));
+        auto* p =
+            safetyhook::nt::allocate_virtual_memory(nullptr, 0x200000, MEM_RESERVE, PAGE_NOACCESS).value_or(nullptr);
         EXPECT_NE(p, nullptr);
         if (p == nullptr)
             return;
-        VirtualFree(p, 0, MEM_RELEASE);
+        (void)safetyhook::nt::free_virtual_memory(p, 0, MEM_RELEASE);
         m_base = p;
     }
 
     ~Window() {
         for (auto* piece : m_pieces)
-            VirtualFree(piece, 0, MEM_RELEASE);
+            (void)safetyhook::nt::free_virtual_memory(piece, 0, MEM_RELEASE);
     }
 
     Window(const Window&) = delete;
@@ -97,7 +100,8 @@ public:
     uint8_t* at(size_t offset) const { return m_base + offset; }
 
     void reserve(size_t offset, size_t size) {
-        auto* p = static_cast<uint8_t*>(VirtualAlloc(at(offset), size, MEM_RESERVE, PAGE_NOACCESS));
+        auto* p =
+            safetyhook::nt::allocate_virtual_memory(at(offset), size, MEM_RESERVE, PAGE_NOACCESS).value_or(nullptr);
         ASSERT_EQ(p, at(offset));
         m_pieces.push_back(p);
     }

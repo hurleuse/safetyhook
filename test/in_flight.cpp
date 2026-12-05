@@ -84,17 +84,19 @@ struct CodePage {
     uint8_t* code{};
 
     CodePage() {
-        code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        code =
+            safetyhook::nt::allocate_virtual_memory(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+                .value_or(nullptr);
         constexpr uint8_t bytes[] = {
             0xB8, 0x2A, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3};
         std::memset(code, 0xCC, 0x1000);
         std::memcpy(code, bytes, sizeof(bytes));
-        FlushInstructionCache(GetCurrentProcess(), code, 0x1000);
+        (void)safetyhook::nt::flush_instruction_cache(code, 0x1000);
     }
 
-    ~CodePage() { VirtualFree(code, 0, MEM_RELEASE); }
+    ~CodePage() { (void)safetyhook::nt::free_virtual_memory(code, 0, MEM_RELEASE); }
 
-    void decommit() const { VirtualFree(code, 0x1000, MEM_DECOMMIT); }
+    void decommit() const { (void)safetyhook::nt::free_virtual_memory(code, 0x1000, MEM_DECOMMIT); }
 
     CodePage(const CodePage&) = delete;
     CodePage& operator=(const CodePage&) = delete;
@@ -105,8 +107,8 @@ int hooked_fn() {
 }
 
 bool is_committed(const void* address) {
-    MEMORY_BASIC_INFORMATION mbi{};
-    return VirtualQuery(address, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT;
+    const auto memory = safetyhook::nt::query_virtual_memory(address);
+    return memory && memory->state == MEM_COMMIT;
 }
 
 } // namespace
@@ -181,8 +183,12 @@ TEST(HookInFlight, ResetAfterWaitsForCallsInsideTheDestination) {
 
     std::atomic<bool> stop{false};
     std::thread caller{[&stop] {
+        // Called through a pointer the optimizer can't follow: GCC otherwise calls a clone of counted_target that is
+        // specialized for the constant argument, and the hook is not on the clone.
+        int (*volatile target)(int) = counted_target;
+
         while (!stop) {
-            [[maybe_unused]] volatile int r = counted_target(1);
+            [[maybe_unused]] volatile int r = target(1);
         }
     }};
 

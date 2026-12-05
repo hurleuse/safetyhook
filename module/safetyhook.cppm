@@ -33,6 +33,33 @@ export {
     using safetyhook::MidHook;
     using safetyhook::MidHookFn;
 
+#if SAFETYHOOK_OS_WINDOWS
+    // nt.hpp
+    namespace nt {
+    using safetyhook::nt::add_vectored_exception_handler;
+    using safetyhook::nt::allocate_virtual_memory;
+    using safetyhook::nt::flush_instruction_cache;
+    using safetyhook::nt::for_each_other_thread;
+    using safetyhook::nt::free_virtual_memory;
+    using safetyhook::nt::get_context_thread;
+    using safetyhook::nt::Handle;
+    using safetyhook::nt::image_base;
+    using safetyhook::nt::MemoryInfo;
+    using safetyhook::nt::module_handle;
+    using safetyhook::nt::procedure_address;
+    using safetyhook::nt::process_image_base;
+    using safetyhook::nt::protect_virtual_memory;
+    using safetyhook::nt::query_virtual_memory;
+    using safetyhook::nt::remove_vectored_exception_handler;
+    using safetyhook::nt::resume_thread;
+    using safetyhook::nt::set_context_thread;
+    using safetyhook::nt::Status;
+    using safetyhook::nt::success;
+    using safetyhook::nt::suspend_thread;
+    using safetyhook::nt::VectoredExceptionHandler;
+    } // namespace nt
+#endif
+
     // os.hpp
     using safetyhook::any_thread_executing_in;
     using safetyhook::fix_ip;

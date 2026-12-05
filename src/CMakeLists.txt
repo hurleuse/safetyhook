@@ -3,6 +3,7 @@ add_library(safetyhook
     easy.cpp
     inline_hook.cpp
     mid_hook.cpp
+    nt.windows.cpp
     os.linux.cpp
     os.windows.cpp
     utility.cpp
@@ -32,9 +33,8 @@ endif()
 if(WIN32)
     target_compile_definitions(safetyhook PRIVATE NOMINMAX=1)
 
-    if(SAFETYHOOK_USE_NT_API)
-        target_compile_definitions(safetyhook PRIVATE SAFETYHOOK_USE_NT_API=1)
-    endif()
+    # The Windows OS layer (nt.windows.cpp) imports from ntdll and nothing else.
+    target_link_libraries(safetyhook PRIVATE ntdll)
 endif()
 
 safetyhook_enable_strict_warnings(safetyhook PRIVATE)
