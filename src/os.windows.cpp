@@ -270,8 +270,6 @@ public:
 
             if (!keep_mappings) {
                 it->second.mappings.clear();
-                it->second.to_page_start = nullptr;
-                it->second.to_page_end = nullptr;
             }
         }
     }
@@ -485,15 +483,18 @@ std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_len, uint8_
     DWORD from_protect = 0;
     DWORD to_protect = 0;
 
-    if (VirtualProtect(from, from_len, new_protect, &from_protect) == FALSE) {
+    // "to" goes first. A thread that faults on "from" is sent to "to" at once, and it must not run what is there until
+    // run_fn is done: when a hook is disabled "to" is the target, which holds the hook's jump until run_fn restores
+    // the original bytes. With "to" already unprotected the thread waits on it instead.
+    if (VirtualProtect(to, to_len, new_protect, &to_protect) == FALSE) {
         return std::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
-    // From here a thread may already have faulted on "from" and be handled after the window.
+    // From here a thread may already have faulted on "to" and be handled after the window. Nothing was moved yet.
     trap_guard.disposition = Disposition::CLOSE_WITHOUT_MAPPINGS;
 
-    if (VirtualProtect(to, to_len, new_protect, &to_protect) == FALSE) {
-        VirtualProtect(from, from_len, from_protect, &from_protect);
+    if (VirtualProtect(from, from_len, new_protect, &from_protect) == FALSE) {
+        VirtualProtect(to, to_len, to_protect, &to_protect);
         return std::unexpected{OsError::FAILED_TO_PROTECT};
     }
 
